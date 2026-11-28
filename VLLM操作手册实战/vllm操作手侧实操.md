@@ -527,4 +527,11 @@ nohup pip install vllm==0.5.4 -i https://mirrors.aliyun.com/pypi/simple/ > insta
 
 > install.log 2>&1（正确）：1 指向了文件，2 指向了 1。结果：错误和正常信息都进文件。
 
-2>&1 > install.log（错误）：2 先指向了 1（此时 1 还是指向屏幕），然后 1 才改变方向指向了文件。结果：正常信息进了文件，但报错信息全都打在屏幕上了。
+2>&1 > install.log（错误）：2 先指向了 1（此时 1 还是指向屏幕），然后 1 才改变方向指向了文件。结果：正常信息进了文件，但报错信息全都打在屏幕上了。  
+
+
+
+---
+环境可以了。  
+![alt text](image-3.png)  
+![alt text](image-4.png)  
