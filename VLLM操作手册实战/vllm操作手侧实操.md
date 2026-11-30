@@ -661,4 +661,38 @@ vLLM 的 PagedAttention 做了完全一样的事，只不过管理对象从 CPU 
 PagedAttention 方式：  
 Block Table (类似页表):
 请求 A: 逻辑块 [0][1][2]  → 物理块 [P5][P12][P3]
-请求 B: 逻辑块 [0][1]    → 物理块 [P8][P5]  ← P5 可以共享
+请求 B: 逻辑块 [0][1]    → 物理块 [P8][P5]  ← P5 可以共享  
+
+
+![alt text](image-6.png)  
+这段截图揭示的是 vLLM 的“显存分页池化”与“前缀缓存（Prefix Caching）”的底层实现细节。
+1. 前半段文字：物理显存池的“借与还”
+“每个 block 固定存放 16 个 token”：这就是我们之前算过的“集装箱”大小。无论你输入的句子多长，显存里都是一块一块 16 个 Token 的格子。
+
+“请求需要新 block 时，从空闲池里拿一个；不需要了，归还空闲池”：
+
+C++ 视角：这不就是标准的对象池（Object Pool）吗？vLLM 启动时，直接把空闲显存全切成 Block，放进一个 FreeList（空闲链表）里。分配就是 pop，释放就是 push。彻底消灭了频繁调用 cudaMalloc 导致的显存碎片和系统调用开销。
+
+这就是 PagedAttention 能高效管理显存的根源。
+
+🔑 2. 后半段源码：BlockHash 是什么黑科技？
+这段代码在 vllm/v1/core/kv_cache_utils.py 里，为什么需要一个 BlockHash？这就要引出大模型推理的终极加速外挂：Prefix Caching（前缀缓存）。
+
+业务场景：
+假设你们公司有 1000 个用户，他们用的都是同一个“AI 客服系统”。
+所有的提问前面，都带了一段长达 2000 字的“系统提示词（System Prompt）”。
+
+没有前缀缓存时：vLLM 会为这 1000 个用户，各自在显存里存 2000 字的 KV Cache（也就是 125 个 Block）。显存瞬间爆炸。
+
+有前缀缓存时：vLLM 会把这段 2000 字的前缀切成 125 个 Block，并计算出它的哈希值（BlockHash）。如果后来的用户前缀哈希值一样，vLLM 直接把物理 Block 的引用计数 +1，大家共享同一份物理显存。  
+
+
+
+总结：你学到了什么？
+显存分配机制：vLLM 的 Block 是固定在 16 个 Token 粒度的，通过全局空闲池分配，极速且无碎片。
+
+前缀共享机制：通过计算 BlockHash，vLLM 能够实现跨请求的 KV Cache 共享。这不仅是省显存，更是省去了重复计算 Prompt 的算力（Prefill 阶段）。
+
+🎯 绝杀话术：
+
+“vLLM 的 PagedAttention 不仅做了显存的分页管理，其底层的 BlockHash 还支撑了 Prefix Caching 机制。对于相同的 System Prompt，vLLM 通过哈希比对，直接复用已有的物理 Block，并增加引用计数。这种机制完美利用了内存池化和哈希索引，极大降低了长上下文和高并发场景下的显存开销。”
