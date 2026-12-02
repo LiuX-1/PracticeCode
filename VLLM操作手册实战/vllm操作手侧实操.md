@@ -768,4 +768,14 @@ weak_ptr	弱引用（观察者）	不增加引用计数，只观察对象是否�
 
 ④ 环状引用死锁
 
-A 里面有个 shared_ptr 指向 B，B 里面有个 shared_ptr 指向 A。导致引用计数永远不可能归零。解决办法：把其中一边改成 weak_ptr。
+A 里面有个 shared_ptr 指向 B，B 里面有个 shared_ptr 指向 A。导致引用计数永远不可能归零。解决办法：把其中一边改成 weak_ptr。  
+
+
+
+### Continuous Batching（连续批处理）  
+![alt text](image-8.png)  
+
+vLLM的调度器不是按批次调度的，而是按迭代（iteration）调度的。每个迭代（一次模型前向传播）完成后，立即检查：
+ 有没有请求完成了？→ 移出，释放 KV Cache block
+ 有没有新请求在排队？→ 加入，分配 block，开始 prefill
+ 正在跑的请求需要继续 decode 吗？→ 分配 token budget
