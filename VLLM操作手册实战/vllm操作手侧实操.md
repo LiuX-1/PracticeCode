@@ -695,4 +695,44 @@ C++ 视角：这不就是标准的对象池（Object Pool）吗？vLLM 启动时
 
 🎯 绝杀话术：
 
-“vLLM 的 PagedAttention 不仅做了显存的分页管理，其底层的 BlockHash 还支撑了 Prefix Caching 机制。对于相同的 System Prompt，vLLM 通过哈希比对，直接复用已有的物理 Block，并增加引用计数。这种机制完美利用了内存池化和哈希索引，极大降低了长上下文和高并发场景下的显存开销。”
+“vLLM 的 PagedAttention 不仅做了显存的分页管理，其底层的 BlockHash 还支撑了 Prefix Caching 机制。对于相同的 System Prompt，vLLM 通过哈希比对，直接复用已有的物理 Block，并增加引用计数。这种机制完美利用了内存池化和哈希索引，极大降低了长上下文和高并发场景下的显存开销。”  
+
+
+-----  
+
+![alt text](image-7.png)  
+这张截图里的代码，是 vLLM V1 架构中调度器（Scheduler）和显存管理器（KVCacheManager）之间最核心的通信协议。  
+
+1. KVCacheBlocks：调度器手里的“提货单”  
+它的作用：代码注释里写了，这是 KVCacheManager 的分配结果，作为 Scheduler 和 Manager 之间的 interface（接口）。
+
+C++ 视角翻译：你可以把它理解为 std::vector<std::shared_ptr<KVCacheBlock>>。
+
+调度器（Scheduler）是个大忙人，它不管底层显存怎么分配。它只需要找 KVCacheManager 要一个“提货单”（KVCacheBlocks）。
+
+拿到提货单后，调度器把单子发给底层的 GPU Worker 去执行计算。
+
+里面的 KVCacheBlock 包含什么？
+
+block_id：物理显存块的编号（相当于指针的地址偏移量，也就是物理页号）。
+
+block_hash：这个块里装的数据的“指纹”（内容哈希）。  
+
+
+2. BlockHashToBlockMap：前缀缓存的“共享账本”  
+它的作用：这是 vLLM 极速推理的杀手锏——前缀缓存（Prefix Caching）的底层数据结构。
+
+为什么需要它？
+假设 100 个用户都用了同一段长达 2000 Token 的 System Prompt。如果没有这个 Map，vLLM 会在显存里存 100 份一样的 KV Cache，直接原地 OOM。
+
+C++ 视角翻译：这就是一个巨大的 std::unordered_map<BlockHash, Block>（哈希表）。
+
+当一段 Token 进来，vLLM 算出一个 block_hash。
+
+去这个 Map 里一查：“哎？这个哈希值我之前见过！”
+
+直接把现有物理块的引用计数（Reference Count）+1，大家一起共享这块显存。  
+
+问：“vLLM 的前缀缓存（Prefix Caching）是怎么实现的？”  
+“在 vLLM 的 V1 架构中，显存管理被抽象为 KVCacheBlocks。每个物理块不仅有 block_id，还有一个通过内容计算的 block_hash。
+底层的 KVCacheManager 维护了一个 BlockHashToBlockMap 的全局哈希表。当新请求的 Token 序列到达时，系统会计算哈希并查表。如果命中相同的哈希（比如相同的系统提示词），系统不需要重新分配显存，也不需要重新计算 Prefill，而是直接复用已存在的物理块，并将引用计数加一。这极大地降低了长上下文和多并发场景下的显存开销与首字延迟（TTFT）。”
