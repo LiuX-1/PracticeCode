@@ -890,3 +890,108 @@ num_tokens_with_spec：总共需要算多少（目标）。
 ![alt text](image-10.png)  
 
 ![alt text](image-11.png)  
+
+
+### 问  
+Chunked Prefill（分块预填充）  解释下  
+
+### 答  
+vLLM 引入了 Chunked Prefill 机制。它打破了传统框架一次性算完整个 Prompt 的做法，将长上下文拆分成多个 Token Chunk。在调度时，调度器绝对优先保证所有 Decode 请求各分配 1 个 Token 的预算，然后将剩余的预算用于分批处理 Prefill Chunk。
+这种设计将 Prefill 从‘同步阻塞大任务’变成了‘时间片轮转任务’，有效消除了长 Prompt 带来的长尾延迟（TTFT 抖动），并且平滑了显存峰值，极大提升了系统的并发稳定性和吞吐量。  
+
+
+### ------  
+![alt text](image-12.png)  
+第一部分：V1 架构为什么非要搞“多进程”？
+你看图里的文字：“V1 采用多进程设计”。这是 V1 架构脱胎换骨的根本。以前（V0 版本）主要是在一个进程里用多线程跑，现在拆成了三个独立的进程：
+
+API Server（前台接待）：
+
+基于 FastAPI + uvicorn，处理外面的 HTTP 请求（就是你刚才敲 curl 的那一层）。
+
+为什么独立？ 因为网络 I/O 经常阻塞，而且 Python 的 FastAPI 处理高并发请求需要消耗 CPU 资源。把它独立出来，就不会影响后端的推理。
+
+Engine Core（调度中心/大脑）：
+
+独立的一个进程。里面装着 Scheduler（我们前面聊的分配 token_budget 的大总管）。
+
+为什么独立？ 它负责维护等待队列、计算 KV Cache 块、分配 Token 预算。这些逻辑非常复杂，如果和 API Server 混在一起，会被 HTTP 请求拖垮。
+
+GPU Workers（车间苦力）：
+
+每个 GPU 对应一个独立进程！
+
+里面跑着 GPUModelRunner，负责真正的 CUDA 前向传播、CUDA Graph 加速和采样（Sampling）。
+
+为什么必须独立且一卡一进程？ 这是核心！Python 有臭名昭著的 GIL（全局解释器锁），多线程根本没法并行跑 CPU 密集型任务；而且 CUDA 上下文管理极其挑剔，一个进程死绑一张卡，最稳定，性能最高。
+
+
+第二部分：ZMQ 是什么？为什么用它搞进程间通信（IPC）？
+你问得太好了：“Linux 有管道、共享内存，为什么要用 ZMQ？”
+
+因为传统的 IPC 满足不了 vLLM 的需求。
+
+管道（Pipe）：只能一对一，且容量有限，容易堵塞。
+
+共享内存（shm）：虽然快，但要自己写极其复杂的同步锁（这很容易写出死锁）。
+
+普通的 Socket（TCP/Unix Domain）：延迟太高，还要自己处理粘包、断包。
+
+ZMQ（ZeroMQ）的降维打击：
+它虽然叫“消息队列”，但它不是像 Kafka 那样的中间件服务器。它是一个嵌入在代码里的、极度轻量级的网络通信库。
+
+C++ 底层实现：ZMQ 底层是用 C++ 写的，无锁队列、零拷贝、异步 I/O，性能极其残暴。
+
+屏蔽底层细节：它封装了极其高级的通信模式：
+
+REQ/REP（请求/响应）
+
+PUB/SUB（发布/订阅）
+
+PUSH/PULL（流水线分发）
+
+在 vLLM 里是怎么用的？
+
+API Server -> Engine Core：API Server 通过 ZMQ 把用户的请求打包，推（Push）给 Engine Core。
+
+Engine Core -> GPU Workers：大总管通过 ZMQ 给每一张卡发指令：“这一轮，卡1 算这几条 Prompt，卡2 算那几条”。
+
+结果回传：GPU 算完生成的新 Token，再通过 ZMQ 推回给 Engine Core，最后传回给 API Server 吐给客户端。
+
+总结：对你（C++ / AI Infra）的震撼启发
+控制面与数据面分离：API 和调度（控制面）不干重活，GPU（数据面）只管算。这是现代高并发系统设计的黄金法则。
+
+多进程架构是绕过 Python GIL 的唯一解：Python 写调度逻辑再厉害，一旦要极速运转，必须把 GPU 运算拆到独立进程。ZMQ 就是连接这些进程的高速神经索。  
+
+“vLLM 底层架构是什么样的？”  
+“vLLM V1 采用了彻底解耦的多进程架构。前端 API Server、中间 Engine Core（调度）、后端 GPU Workers 完全分离。为了保证进程间高并发、低延迟的通信，底层采用了基于 C++ 实现的 ZeroMQ（ZMQ）框架。这种架构不仅绕过了 Python 的 GIL 限制，还实现了算力调度的极致稳定。”  
+
+
+
+### 问  
+之前还介绍过v1和v0的哪些差异  
+### 答  
+V0 与 V1 的核心差异全览
+对比维度	V0 架构（传统版，你装的 0.5.4）	V1 架构（未来主流，手册基准）
+调度器（Scheduler）	显式区分 Prefill 和 Decode 阶段，状态机极其复杂，代码庞大。	极简抽象：只看 已计算 Token 和 需计算 Token，用 token_budget 一视同仁地分配。
+进程模型	偏向多线程，容易被 Python 的 GIL（全局解释器锁）卡脖子。	纯多进程架构：API Server、Engine Core、GPU Workers 完全独立。
+进程间通信	主要靠 Python 原生的多进程通信。	引入 ZMQ（ZeroMQ）：用 C++ 底层的高性能消息库，实现极低延迟、无锁化的数据流转。
+Chunked Prefill	后期通过硬编码/复杂逻辑打补丁加上去的。	原生融合：因为只有 token_budget 概念，分块预填充天然支持，平滑混批。
+显存/前缀缓存	块管理逻辑相对糅合。	引入了清晰解耦的 BlockHashToBlockMap，Prefix Caching（前缀缓存）的命中效率和共享能力极强。
+吞吐量与延迟	表现优秀。	全面碾压 V0，尤其在高并发、长上下文混合场景下，吞吐量显著提升，尾延迟极度平滑。  
+![alt text](image-13.png)  
+
+重温几个最致命的改变
+1. 从“多线程”走向“彻底多进程 + ZMQ”
+你之前跑代码时觉得 vLLM 很稳，是因为 V0 在多线程下还能勉强撑住。但在 V1 里，因为 Python 的 GIL 限制，大模型推理这种重 CPU 调度的活，多线程会互相卡死。
+V1 直接把“前台接待（API）”、“大总管（Engine Core）”和“车间工人（GPU Workers）”拆成了完全独立的进程，中间用 ZMQ 传递消息。这就好比把一家单打独斗的作坊，变成了流水线工厂，彻底释放了硬件的并发能力。
+
+2. 调度哲学的降维打击（消除 Prefill/Decode 状态机）
+这是 V1 最牛的设计（咱们刚刚聊过）。
+
+V0 的代码里：到处是 if is_prefill 和 else if is_decode，逻辑极其绕。
+
+V1 的代码里：万物皆可 Token。只要你缺 Token，我就从预算里拨给你。这种数学抽象，让代码量暴跌，Bug 率骤降。
+
+3. Prefix Caching（前缀缓存）的威力被彻底释放
+V1 引入了更清晰的 BlockHashToBlockMap 和 KVCacheBlocks 数据结构。当 100 个用户用同一个系统提示词（System Prompt）时，V1 可以在底层把这 100 个请求的物理 Block 引用计数瞬间加满，共享同一份显存。这在 V0 里实现起来要别扭得多。
