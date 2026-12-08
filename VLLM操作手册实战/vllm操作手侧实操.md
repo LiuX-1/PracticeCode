@@ -1222,3 +1222,31 @@ string result = tokenizer.decode(output_ids);
 
 
 模型决定了它“最多能写多长”，而 max_tokens 决定了你这次“只想让它写多长”。  
+
+
+
+
+
+### ------------------------------------
+### 离线推理  
+"离线推理"就是用脚本直接调用模型生成文本，不需要启动服务器。适合批量处理、脚本自动化、效果验证等场景。  
+
+ LLM(model=...)：加载模型到 GPU。默认使用 90% 显存（gpu_memory_utilization=0.9）。如果 GPU
+上还有别的程序，会报 OOM。
+ SamplingParams(...)：控制生成行为。temperature=0.7 让输出有一定随机性但不混乱。
+ llm.generate(...)：批量推理。注意输入是一个列表，可以同时传多条 prompt。
+ output.outputs[0].text：每个 prompt 的输出可能有多个（n > 1 时），默认 n=1，所以取 [0]  
+
+ 从 HuggingFace vs ModelScope 加载模型  
+ 默认 HuggingFace
+llm = LLM(model="Qwen/Qwen2.5-7B-Instruct")  
+模型会从 HuggingFace Hub 下载，缓存到 ~/.cache/huggingface/hub/  
+使用 ModelScope（国内推荐）
+import os
+os.environ["VLLM_USE_MODELSCOPE"] = "True"
+llm = LLM(model="Qwen/Qwen2.5-7B-Instruct")
+会从 ModelScope 下载，国内速度快很多
+本地模型路径
+llm = LLM(model="/data/models/Qwen2.5-7B-Instruct")
+直接从本地目录加载，不联网
+本地路径下需要包含完整的 HuggingFace 模型文件：config.json、tokenizer.json、*.safetensors 等
