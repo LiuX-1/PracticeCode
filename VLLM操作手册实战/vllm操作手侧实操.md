@@ -1474,4 +1474,40 @@ vLLM 专门写了一个 OpenAIServingChat 类。
 
 等底层吐出数字了，它再包一层壳，变成 OpenAI 的 JSON 扔给你。
 
-总结：方式一（对象适配器）的“使用”，就是把老工具塞进新包装里。你的业务代码永远只拿新包装（Target 指针）去调，底层不管你换什么模型（Qwen 换 DeepSeek），只要塞进这个包装里，前端代码一行都不用改！
+总结：方式一（对象适配器）的“使用”，就是把老工具塞进新包装里。你的业务代码永远只拿新包装（Target 指针）去调，底层不管你换什么模型（Qwen 换 DeepSeek），只要塞进这个包装里，前端代码一行都不用改！  
+
+
+
+
+## ---------------------------------  
+
+![alt text](image-15.png)  
+## 问
+这里的curl使用的是get还是post，为什么不用声明  
+## 答  
+个命令使用的是 POST，之所以没有显式声明（没写 -X POST），是因为 curl 底层做了一个隐式转换的魔法。
+
+🪄 1. 为什么不声明也是 POST？
+截图中这一行是核心：
+-d '{"model": "..."}'
+
+在 curl 的设计逻辑里，有一个约定俗成的规矩：只要你使用了 -d（或者 --data、--data-binary）这个参数，curl 就会默认把 HTTP 请求方法切换为 POST。
+
+因为 -d 的英文全称是 data，意思就是“我要向服务器提交数据”。在 HTTP 协议里，提交数据用 POST 是最标准的做法。curl 为了让你少敲几个字，把这一步自动化了。
+
+💻 2. 底层发生了什么？
+当你敲下这行命令时，curl 在底层悄悄干了这几件事：
+
+创建一个 HTTP 请求。
+
+看到你写了 -d，默默把请求行的方法改成了 POST /v1/completions。
+
+把你单引号里的那坨 JSON 文本，直接塞进了 HTTP 的 Body（报文正文） 里。
+
+因为你不写 -X POST，它还会默认加一个 Content-Type: application/x-www-form-urlencoded 请求头。但截图中你用 -H 强行覆盖成了 application/json，这是非常标准的做法。
+
+如果你手贱加上了 -X GET 会怎样？
+如果写成 curl -X GET ... -d '{"prompt":"..."}'，curl 依然会把 JSON 塞进 Body，但请求行会变成 GET /v1/completions。此时，很多现代的服务器（包括 vLLM 的 FastAPI）会直接给你返回 400 Bad Request，因为标准规定 GET 请求不应该带 Body。  
+
+
+“在使用 curl 测试 vLLM 接口时，虽然省略了 -X POST，但由于使用了 -d 参数，curl 会自动将其构造为 POST 请求，并将 JSON 数据放入 HTTP Body 中。在 AI 推理场景下，由于 Prompt 长度通常超过 GET 请求的 URL 限制，且推理操作会消耗 GPU 算力并影响服务器状态（非幂等），因此必须使用 POST 方法。在编写自动化测试脚本时，为了语义严谨，我通常会显式声明 -X POST 并配合 -H 指定 JSON 格式。”
