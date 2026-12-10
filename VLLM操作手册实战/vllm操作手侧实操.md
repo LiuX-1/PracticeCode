@@ -1510,4 +1510,106 @@ vLLM 专门写了一个 OpenAIServingChat 类。
 如果写成 curl -X GET ... -d '{"prompt":"..."}'，curl 依然会把 JSON 塞进 Body，但请求行会变成 GET /v1/completions。此时，很多现代的服务器（包括 vLLM 的 FastAPI）会直接给你返回 400 Bad Request，因为标准规定 GET 请求不应该带 Body。  
 
 
-“在使用 curl 测试 vLLM 接口时，虽然省略了 -X POST，但由于使用了 -d 参数，curl 会自动将其构造为 POST 请求，并将 JSON 数据放入 HTTP Body 中。在 AI 推理场景下，由于 Prompt 长度通常超过 GET 请求的 URL 限制，且推理操作会消耗 GPU 算力并影响服务器状态（非幂等），因此必须使用 POST 方法。在编写自动化测试脚本时，为了语义严谨，我通常会显式声明 -X POST 并配合 -H 指定 JSON 格式。”
+“在使用 curl 测试 vLLM 接口时，虽然省略了 -X POST，但由于使用了 -d 参数，curl 会自动将其构造为 POST 请求，并将 JSON 数据放入 HTTP Body 中。在 AI 推理场景下，由于 Prompt 长度通常超过 GET 请求的 URL 限制，且推理操作会消耗 GPU 算力并影响服务器状态（非幂等），因此必须使用 POST 方法。在编写自动化测试脚本时，为了语义严谨，我通常会显式声明 -X POST 并配合 -H 指定 JSON 格式。”  
+
+
+### 问  
+![alt text](image-16.png)  
+多轮对话还得专门这么搞吗。不能发一个再发一个吗  
+### 答  
+：确实必须这么搞，绝对不能只发当前这一句。如果不带历史记录，大模型会瞬间“失忆”。  
+ 1. 为什么不能“发一个再发一个”？
+大模型本身是个“无状态”的纯数学函数。你发一句 "那写文件呢？" 过去，如果没有前面的历史，模型看到的就只有这 6 个字。它根本不知道你在问什么（是写代码文件？还是写 txt 文件？）。
+
+HTTP 也是无状态的。你调一次 vLLM 的 /v1/chat/completions，底层的 TCP 甚至可能是一次全新的连接。服务器处理完你的请求，立刻就释放了显存，不会在后台偷偷给你建一个“聊天室”帮你存历史。
+
+🧠 2. 为什么你在网页版（如 ChatGPT、Kimi）不用这么做？
+因为网页前端（或者浏览器）在替你负重前行。
+你看截图里的代码，其实就是网页前端在后台偷偷干的事情。网页端每次你发消息，前端都会把你的这句话，和之前的聊天记录拼成一个大数组，悄悄发给服务器。服务器算完返回，前端再把 AI 的回答存进本地内存。所以你看起来是无缝的。  
+
+3. AI Infra 视角的终极真相：这就是 KV Cache 的用武之地！
+星辰大海，如果你每次都把前面几万字的历史全量发给服务器，那对 GPU 来说岂不是在疯狂做重复的矩阵计算？那卡不早就烧了？
+
+这正是你之前学的 PagedAttention 和 Prefix Caching（前缀缓存）发挥作用的地方！
+
+前端把完整的 messages 数组（包含历史）发过去。
+
+vLLM 收到后，发现前面的 Prompt（历史记录）我都算过一遍了，KV Cache 还在显存里！
+
+它直接利用前缀缓存（Hash 匹配），跳过前面历史记录的计算，只算你最新发的那一句。
+
+所以，前端发全量数据是安全的，底层引擎会帮你做“断点续传”。
+
+⚠️ 4. 工程实战的深坑：不能无限追加！
+截图里的代码有一个致命的隐患：它会无限 append 下去。
+如果你聊了 100 轮，messages 数组变成了 5 万字。下一秒发过去，你的显存直接 OOM（爆显存）了。
+
+在真实的生产系统中，你必须在代码里做“截断”或“滑动窗口”：
+
+滑动窗口：只保留最近 10 轮的对话记录，把最早的删掉。
+
+滚动总结：用一个轻量级模型，把前面的历史总结成 100 个字，替代掉原始历史。  
+
+“大模型和 HTTP 协议都是无状态的，因此多轮对话本质上是‘应用层通过拼接 Prompt 维护上下文’。客户端每次请求都需要携带完整的 messages 历史记录。
+在 AI Infra 层面，由于历史记录很长，如果不做优化会导致极大的 Prefill 计算开销。vLLM 通过 Prefix Caching（前缀缓存） 机制，对历史 Prompt 的 KV Cache 进行哈希匹配复用，大幅降低了 TTFT（首字延迟）。同时，为了防止上下文超长导致 OOM，工程上通常会使用滑动窗口丢弃早期历史，或者做长文本摘要来实现上下文压缩。”  
+
+
+### 问  
+![alt text](image-17.png)  
+### 答  
+ 1. 为什么要搞个 Chat Template？（方言问题）
+大模型因为各家训练的数据不同，它们“打招呼”的方式（也就是控制符/占位符）完全不同。
+
+Llama 3 习惯用：<|begin_of_text|>
+
+Qwen 习惯用：<|im_start|> 和 <|im_end|>
+
+ChatGLM 习惯用：[Round 1]\n
+
+如果你把 Qwen 的格式（特殊字符）喂给 Llama，Llama 会直接懵掉，输出一堆乱码（这就是为什么有时候你部署模型，发现它变傻了、开始胡言乱语，大概率是模板配错了）。
+
+Chat Template 的职责，就是把你传进来的 messages 列表，按照模型特有的“方言”，拼接成一个大字符串。
+
+⚙️ 2. vLLM 怎么帮你偷懒的？
+截图里有一句极其关键的话：“定义在模型的 tokenizer_config.json 中。vLLM 会自动读取。”
+
+还记得咱们前面复习的 HuggingFace 配置文件吗？tokenizer_config.json 里面就藏着一个 Jinja2（一种模板语言）格式的字符串。
+当你跑 vllm serve 时，vLLM 会去读这个配置，自动按照官方规定好的格式帮你拼装。
+
+🔍 3. 逐行拆解底下的 Jinja2 代码
+截图底下的那段代码，就是一个最简单的拼接逻辑（伪代码翻译）：
+
+jinja
+{% for message in messages %}                  // C++里的：for (auto msg : messages) 遍历
+  {% if message['role'] == 'user' %}           // 如果这条消息是用户发的
+User: {{ message['content'] }}                 // 就拼成 "User: 你是谁？"
+  {% elif message['role'] == 'assistant' %}    // 如果这条是AI回的
+Assistant: {{ message['content'] }}            // 就拼成 "Assistant: 我是AI。"
+  {% elif message['role'] == 'system' %}       // 如果是系统提示词
+System: {{ message['content'] }}               // 就拼成 "System: 你是一个编程助手。"
+  {% endif %}
+{% endfor %}
+
+{% if add_generation_prompt %}Assistant: {% endif %} // 最后加上一句 "Assistant:" 告诉模型“该你说话了”
+最终发给 GPU 的并不是一个 JSON 数组，而是一整段这样的纯文本：
+System: 你是一个Python助手\nUser: 怎么读文件？\nAssistant:
+
+🚀 4. 为什么截图里说“某些情况需要手动指定”？
+在真实的企业环境中，你经常会遇到以下情况：
+
+你们公司在本地微调（SFT）了自己的模型，你们自己规定了一套奇葩的格式（比如用 ### Human: 和 ### AI:）。
+
+开源模型自带的模板有 Bug，或者你不满意。
+
+模型是旧的基座版（Base），没有聊天功能，没带 chat_template。
+
+这时候，vLLM 启动就会报错：ValueError: Cannot use chat template...。
+解决办法就是截图里的命令，你写一个 .jinja 文件，手动塞给 vLLM：
+
+bash
+vllm serve my-model --chat-template ./my_template.jinja  
+
+
+“你在部署不同开源模型（比如 Qwen 和 Llama）时，遇到过什么格式兼容问题吗？”  
+“这涉及到 Chat Template 机制。不同的 LLM 具有各自特定的对话控制符（如 Qwen 的 <|im_start|>）。在使用 vLLM 或 OpenAI 兼容接口时，必须确保应用层传入的 messages 数组，能通过对应模型的 chat_template（定义在 tokenizer_config.json 中）正确拼接成模型训练时的格式。如果模板不匹配，会导致模型无法理解指令，甚至生成乱码。
+在实际部署中，我通常依赖 vLLM 自动读取模板；如果是微调的自定义模型，我会通过 --chat-template 参数注入自定义的 Jinja2 模板。另外，在做 Prefix Caching（前缀缓存） 时，模板的一致性也极其关键，如果每次拼接都不一样，前缀缓存将完全失效。”
