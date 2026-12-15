@@ -1882,4 +1882,30 @@ vLLM 作为一个通用推理引擎，它不想、也不该去维护 Qwen 怎么
 这就像什么？
 vLLM 是一个“万能烹饪机（Jinja2引擎）”。至于今天做川菜还是粤菜，它不管，它让你把“菜谱（chat_template字符串）”带过来，它照着菜谱执行。  
 
-“vLLM 内部确实将其作为基础依赖集成了 Jinja2 库，但它采用了一种‘引擎驱动 + 模板动态提取’的架构。vLLM 不会在代码中硬编码任何模型的拼接逻辑。它会在初始化时，动态读取 HuggingFace 模型配置中的 chat_template 字符串，将其注入 Jinja2 引擎进行渲染。这种设计彻底解耦了‘推理框架代码’与‘模型提示词规范’，使 vLLM 具备了极其强大的泛化能力，能够零成本适配业界所有主流模型。”
+“vLLM 内部确实将其作为基础依赖集成了 Jinja2 库，但它采用了一种‘引擎驱动 + 模板动态提取’的架构。vLLM 不会在代码中硬编码任何模型的拼接逻辑。它会在初始化时，动态读取 HuggingFace 模型配置中的 chat_template 字符串，将其注入 Jinja2 引擎进行渲染。这种设计彻底解耦了‘推理框架代码’与‘模型提示词规范’，使 vLLM 具备了极其强大的泛化能力，能够零成本适配业界所有主流模型。”  
+
+
+
+
+## 并行策略与多 GPU 部署  
+单卡放不下的模型，或者需要更高吞吐量时，就需要多卡部署。vLLM 支持四种并行策略，可以灵活组合。  
+### 1. Tensor Parallelism（张量并行）  
+原理  
+把模型参数按层切分到多张 GPU 上。比如 70B 模型有 80 层 Transformer，2 卡 TP 时每张卡负责 40 层的前向传播。
+更准确地说，TP 是在每个注意力头和 MLP 层内部切分：每张卡计算一部分注意力头和一部分 MLP
+中间维度，然后通过 AllReduce 聚合结果。  
+适用场景  
+ 单卡放不下的模型（如 70B 需要两张 A100）
+ 想加速单次推理（更多 GPU 并行计算）  
+配置  
+vllm serve Qwen/Qwen2.5-72B-Instruct --tensor-parallel-size 2
+llm = LLM(model="Qwen/Qwen2.5-72B-Instruct", tensor_parallel_size=2)  
+
+性能特点  
+ 通信开销：每层都需要 AllReduce，GPU 之间需要高速互联（NVLink 最佳，PCIe 也可以但带宽是瓶颈）
+ 线性加速比：理想情况下 2 卡速度接近 2 倍，但通信开销会吃掉一部分
+ 显存分配：每张卡只存一半参数 + 对应的 KV Cache  
+源码中的并行配置  
+从 vllm/config/parallel.py 中可以看到 TP 相关配置：  
+DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
+默认使用 mp（多进程）作为分布式后端。多节点时用 ray。
