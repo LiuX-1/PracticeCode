@@ -1908,4 +1908,14 @@ llm = LLM(model="Qwen/Qwen2.5-72B-Instruct", tensor_parallel_size=2)
 源码中的并行配置  
 从 vllm/config/parallel.py 中可以看到 TP 相关配置：  
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
-默认使用 mp（多进程）作为分布式后端。多节点时用 ray。
+默认使用 mp（多进程）作为分布式后端。多节点时用 ray。  
+
+
+
+## 一点思考，抬头看看路  
+
+见 谷歌  ai聊天  
+
+
+
+
