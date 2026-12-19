@@ -2173,4 +2173,60 @@ vLLM 启动 HTTP 服务时，Uvicorn 底层会 listen(fd, backlog)。如果 back
 ##  大模型推理回顾  
 QKV  
 每个词生成QKV 然后每个词的Q需要与所有词的K和V进行运算  
-增量计算 仅需计算新词的Q向量， 与KV 缓存中其他词的K和V做运算。
+增量计算 仅需计算新词的Q向量， 与KV 缓存中其他词的K和V做运算。  
+
+
+
+## vllm回顾  
+vLLM 经历了一次重大的架构升级：
+ V0（2023-2024）：初代架构，PagedAttention + Continuous Batching，奠定了核心优势  
+ V1（2024-至今）：多进程架构重构，API Server / Engine Core / GPU Worker 分离，调度更高效，Chunked
+Prefill 默认开启  
+
+
+### PagedAttention：像操作系统管理内存一样管理 KV Cache  
+- 消除碎片：不再有"包间空座"问题  
+- 显存利用率高：同样显存能服务更多并发请求
+- 支持内存共享：同一 system prompt 的多个请求可以共享 KV Cache block  
+
+即：  
+- 不需要连续的物理内存——逻辑上连续，物理上可以散落各处
+- 按需分配——用了才占物理页，不用就归还
+- 可以共享——多个进程映射到同一个物理页  
+
+即 kv cache的分块管理  
+每个 block 固定存放 16 个 token 的 KV 数据（源码 CacheConfig.DEFAULT_BLOCK_SIZE = 16）。请求需要新 block
+时，从空闲池里拿一个；不需要了，归还空闲池。
+
+### Continuous Batching：不等齐，来了就干  
+
+### OpenAI 兼容 API：零代码迁移  
+
+### 丰富的并行策略  
+- TP
+模型参数按层切分到多 GPU
+
+- PP
+模型层分阶段分布到不同 GPU  
+
+- DP
+复制模型，并行处理不同请求批次  
+
+- EP
+MoE 模型的专家网络分布到多 GPU  
+
+
+### Chunked Prefill（分块预填充）  
+- 问题：长上下文的 prefill 是个大活
+- 解决：把 prefill 分块  
+关键设计：优先保证 decode 请求的延迟。每个迭代中：
+ 先给所有 decode 请求分配 1 个 token 的 budget。
+ 剩余的 budget 才用来做 prefill 的 chunk
+这样 decode 请求（用户正在等输出的）不会被长 prefill 阻塞。  
+
+
+### 大模型在线服务  
+ 离线推理适合批量处理，但如果你要让其他应用调用模型，就需要把模型跑成服务。vLLM 内置了 OpenAI 兼容的 API服务器，零配置迁移。
+- Chat Template 机制
+Chat Template 是用 Jinja2 写的模板，定义在模型的 tokenizer_config.json 中。vLLM 会自动读取。  
+不同模型对应自己不同的Chat Template，vllm自动识别，然后拼接成一个大字符串。
