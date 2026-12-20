@@ -2231,4 +2231,125 @@ MoE 模型的专家网络分布到多 GPU
  离线推理适合批量处理，但如果你要让其他应用调用模型，就需要把模型跑成服务。vLLM 内置了 OpenAI 兼容的 API服务器，零配置迁移。
 - Chat Template 机制
 Chat Template 是用 Jinja2 写的模板，定义在模型的 tokenizer_config.json 中。vLLM 会自动读取。  
-不同模型对应自己不同的Chat Template，vllm自动识别，然后拼接成一个大字符串。
+不同模型对应自己不同的Chat Template，vllm自动识别，然后拼接成一个大字符串。  
+
+
+## 启动服务  
+- vllm serve Qwen/Qwen2.5-7B-Instruct  
+
+- vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --host 0.0.0.0 \              # 监听地址
+  --port 8000 \                  # 监听端口
+  --api-key your-secret-key \    # API Key（可选，用于鉴权）
+  --served-model-name my-model   # 在 API 中显示的模型名（默认用原始模型名）  
+- vLLM 的 CLI 定义在 vllm/entrypoints/cli/main.py 中，支持以下子命令：
+子命令    说明
+vllm serve启动 OpenAI 兼容 API 服务器
+vllm chat交互式聊天
+vllm complete交互式文本补全
+vllm bench基准测试
+vllm collect-env环境诊断
+vllm run-batch批量运行  
+
+
+1. 六个子命令分别怎么用、什么时候用  
+
+
+| 子命令 | 干什么| 典型敲法 / 场景|
+| --- | --- | --- |
+|vllm serve| 启动 OpenAI 兼容的 HTTP API 服务器（常驻进程）| 生产部署、给前端/网关/curl 调用。你已经跑通的就是这个。|
+|vllm chat |在终端里直接启动交互式聊天 | 本地快速试模型对话效果，不用另开 curl。|
+|vllm complete	|终端交互式文本补全（接龙）	|验证 Base 模型或 /v1/completions 效果。|
+|vllm bench	|做基准测试/压测	|测吞吐量 TPS、首字延迟 TTFT、并发瓶颈；面试聊性能调优时很有用。|
+|vllm collect-env	|收集环境诊断信息	|排查 CUDA、PyTorch、驱动、依赖版本问题，或提交 issue 时用。|
+|vllm run-batch	|离线批量跑一堆请求	|不需要 HTTP 服务，直接读一批 JSON/JSONL 输入跑完输出，适合离线任务。|  
+
+
+3. 几个子命令的具体示例
+① vllm chat（终端直接聊）
+
+bash
+vllm chat --model Qwen/Qwen2.5-7B-Instruct
+进去后直接输入问题就行；也支持连接已经启动的服务（取决于版本，可用 --help 看是否支持 --url）。
+
+② vllm complete（文本接龙）
+
+bash
+vllm complete --model facebook/opt-125m  
+③ vllm bench（压测）
+不同版本命令略有差异，常见用法类似：
+
+bash
+vllm bench throughput --model Qwen/Qwen2.5-7B-Instruct
+ 或
+vllm bench latency --model Qwen/Qwen2.5-7B-Instruct
+就是自动构造一批请求，统计 TPS、TTFT、总延迟。你之前手算并发度 N 和延迟曲线，这个命令就是拿来实测的。  
+
+Throughput 测试：重点看 总 tokens/s、GPU KV cache 利用率、并发数。
+
+Latency 测试：重点看 TTFT（首字延迟）、TPOT（每 token 时间）、端到端延迟。
+
+④ vllm collect-env（环境体检）
+
+bash
+vllm collect-env
+打印一堆驱动、CUDA、PyTorch、GPU、依赖信息，排查“为什么跑不起来”很实用。
+
+⑤ vllm run-batch（离线批处理）
+通常读取一个 JSONL 文件，一行一个请求，批量生成结果，适合不想起 HTTP 服务的批处理场景。  
+
+
+###  同一次对话，为什么会出现两个角色的情况
+![alt text](image-18.png)  
+
+其实在 Chat Completions API 里，一次请求不是“一句话”，而是一整段“剧本”。模型需要靠 role 来分清：哪句是规矩，哪句是用户的问题，哪句是模型之前说过的回答。  
+
+三个角色分别是谁
+|role	|含义	|在这个例子里|
+|---|---|---|
+|system	|系统指令 / 人设 / 规则	|“你是一个技术助手”|
+|user	|用户实际输入的问题	|“解释一下 Transformer 的自注意力机制”|
+|assistant	|模型（AI）的回复	|本次请求暂时没有；多轮对话时会把上一轮回答追加进来|  
+
+为什么不能直接拼成一句话？
+如果去掉 role，直接把文本拼成：
+你是一个技术助手 解释一下 Transformer 的自注意力机制
+
+模型会分不清：
+
+前半句是指令，还是用户粘贴的普通文本？
+
+哪部分是它应该遵守的设定？
+
+哪部分是用户要它回答的问题？
+
+加上 role 后，底层的 Chat Template（Jinja2） 会把它渲染成模型训练时见过的格式，类似：
+<|im_start|>system
+你是一个技术助手<|im_end|>
+<|im_start|>user
+解释一下 Transformer 的自注意力机制<|im_end|>
+<|im_start|>assistant  
+
+
+
+多轮对话时角色会更多
+第二轮时，messages 会变成：  
+[
+  {"role": "system", "content": "你是一个技术助手"},
+  {"role": "user", "content": "解释一下 Transformer 的自注意力机制"},
+  {"role": "assistant", "content": "自注意力机制是……"},
+  {"role": "user", "content": "那 KV Cache 呢？"}
+]  
+这里 system、user、assistant 全都出现，是因为要把完整剧本带给模型，它才知道上下文。  
+
+
+结合 AI Infra 的意义
+- 无状态：HTTP 和模型本身不记历史，所以每次都要把带角色的 messages 全量发过去，靠角色还原上下文。
+
+- Chat Template 依赖 role：Jinja2 模板就是按 role 分支拼接的，角色错了，模板渲染就错，模型就会胡言乱语。
+
+- Prefix Caching：很多请求的 system 角色内容相同，vLLM 会把这段前缀的 KV Cache 缓存起来，多个用户共享，省显存、降 TTFT。
+
+- 权限与安全：system 一般由应用/平台控制，user 是外部输入；角色区分也方便网关做审计和过滤。
+
+一句话：同一次请求里出现多个角色，是因为你发给模型的不是“一句话”，而是一段带说话人标签的对话剧本。
