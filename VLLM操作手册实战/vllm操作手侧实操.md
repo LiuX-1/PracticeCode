@@ -2362,3 +2362,56 @@ vllm collect-env
 这些参数直接影响服务的吞吐量和延迟，是生产部署的核心配置。  
 ![alt text](image-19.png)
 
+- 参数解释  
+
+|参数	|默认值	|作用	|怎么调（实战建议）|  
+| --- | --- | --- |---|  
+|--max-model-len	|模型最大长度	|单条请求最大上下文长度（含输入+输出）|	不跑长文本就设小，如 4096 或 8192。设太大浪费 KV Cache，甚至启动 OOM|
+|--max-num-seqs	|128	|同一时刻最多并发处理多少条序列（并发度 N 的上限）	|显存紧就调小，比如 16/32/64；并发压测可调大，但受 KV Cache 容量限制|
+|--max-num-batched-tokens	|自动	|每次调度迭代最多喂给 GPU 的 token 数（Chunked Prefill 的预算）	|大值 → TTFT 更好（长 Prefill 快点算完）；小值 → ITL（逐字间隔）更平滑。常用 2048/4096|
+|--gpu-memory-utilization	|0.9	|vLLM 最多占多少比例的 GPU 显存	|建议 0.85~0.9。太高容易 OOM/挤爆系统，太低 KV Cache 池变小并发上不去|
+|--enable-prefix-caching	|False	|开启前缀缓存，相同前缀（如 system prompt）共享 KV Cache|	大量请求共用 system 提示词时强烈建议开，省显存降 TTFT|
+|--enforce-eager	|False	|禁用 CUDA Graph，用 eager 模式执行	|调试/排错时开（报错时更容易定位）；生产别开，会变慢|  
+
+
+
+- max-num-seqs	解释  
+vLLM 内部调度器维护一个 RUNNING 队列。max-num-seqs 限制的就是 running.size() 的上限。超过这个数的请求，只能留在 WAITING 队列里等，不能进这一轮的 GPU Batch。  
+
+- max-num-batched-tokens 解释  
+调大调小的影响
+
+|设置	|效果|
+|---|---|
+|值大（如 4096/8192）|	一轮能吞更多 token，长 prefill 更快算完 → TTFT 更好；但一轮 GPU 计算时间长，decode 的逐字间隔可能变差|
+|值小（如 512/1024）	|每轮很快算完，decode 吐字更平滑 → ITL 更好；但长 prefill 要被切更多轮，TTFT 变差|  
+
+一句话总结  
+max_num_batched_tokens 就是调度器每一轮循环里，允许打包送给 GPU 做一次 forward 的 token 总预算。
+decode 请求每个先扣 1 个预算，剩下的预算给 prefill 按块分配；预算不够，长 prompt 就被 Chunked Prefill 切成多轮算。它不是单个请求的长度限制，而是整轮迭代的计算量闸门。  
+
+- 结合你的 4090D + Qwen2.5-7B 算一下  
+你的 4090D 是 24GB：  
+7B FP16 权重约 14~15GB。  
+--gpu-memory-utilization 0.9 约允许用 21.6GB。  
+剩下约 6~7GB 留给 KV Cache 和系统开销。  
+Qwen2.5-7B 是 GQA 架构，每个 token 的 KV Cache 不算大，但如果你同时设置 --max-model-len 8192 和 --max-num-seqs 64，极端情况下 64 条请求都占满 8192 上下文，KV Cache 需求可能超过剩余显存。不过 vLLM 实际是按可用 Block 池动态分配的，不会一次性全预占，并发上限会被 KV Cache 池自然卡住。  
+
+- 解释“重约 14~15GB”  
+14~15GB 是 模型权重本身的静态显存占用，不是“一次推理请求的最大占用”，也不等于“整个推理服务只占 14~15GB”。  
+
+1. 模型权重：14~15GB（只加载一次，所有请求共享）
+Qwen2.5-7B FP16 的权重约 14~15GB。
+vLLM 启动时把这部分一次性加载进 GPU 显存，之后不管来 1 个请求还是 64 个并发，权重都只有这一份，不会每个请求复制一份。  
+2. 单条请求的 KV Cache：通常几十 MB 到几百 MB，长文本可能上 GB
+推理时，每条请求根据输入+输出长度动态产生 KV Cache。
+以 7B FP16 为例，每 token 的 KV Cache 大约几十 KB；如果你上下文几千 token，单条请求就是几百 MB；如果开到 32K/128K，单条就能吃掉好几 GB。  
+ 3. 中间激活值 + 系统/CUDA 开销
+Prefill 长 Prompt：中间激活值（activations）会有瞬时尖峰，长度越大越明显。
+CUDA 上下文、CUDA Graph、显存碎片、vLLM 元数据：通常也要占几 GB。  
+4. vLLM 实际占用：按 gpu-memory-utilization 吃满预留池
+你设置 --gpu-memory-utilization 0.9 时，24GB 的 4090D 上，vLLM 会按约 21.6GB 去规划：
+14~15GB 权重；
+剩余约 6~7GB 切成 KV Cache Block 池；
+再预留激活/系统/碎片空间。
+所以整个 vLLM 实例启动后，显存占用往往接近你设定的 0.9 比例，而不是只占 14~15GB。
