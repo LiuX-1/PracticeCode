@@ -2750,4 +2750,9 @@ vLLM 启动时读 config.json：
 
 所以调 --gpu-memory-utilization、--max-model-len、--max-num-seqs 时，本质上都是在和 hidden_size、层数、KV 头数算出来的显存账单博弈。
 
-***一句话：隐藏维度越大，权重显存和计算量通常平方级增长；KV Cache 在 MHA 下直接跟 hidden_size 走，在 GQA/MQA 下主要看 KV 头数和 head_dim，但隐藏维度仍通过 head_dim 和模型设计间接影响显存。***
+***一句话：隐藏维度越大，权重显存和计算量通常平方级增长；KV Cache 在 MHA 下直接跟 hidden_size 走，在 GQA/MQA 下主要看 KV 头数和 head_dim，但隐藏维度仍通过 head_dim 和模型设计间接影响显存。***  
+
+
+## 并行策略与多 GPU 部署  
+
+### Tensor Parallelism（张量并行）
