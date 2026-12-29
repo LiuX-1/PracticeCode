@@ -2995,6 +2995,64 @@ while(true) 不是忙循环；epoll_wait(-1) 在没事件时会把线程睡眠�
 明白了，没就绪事件就一直卡在epoll wait了，不会疯狂while
 
 
+### 高性能网络编程模式---PROACTOR模式（前摄器/主动器模式）  
+![alt text](image-26.png)  
+
+
+**Reactor 是“内核告诉你哪个 fd 就绪了，你自己去 read/write 搬数据”；Proactor 是“你告诉内核往哪读/写，内核在后台连数据搬运都干完，再通知你操作已完成”。**
+
+
+
+
+1. Reactor vs Proactor 核心区别  
+
+|对比维度	|Reactor（反应堆）	|Proactor（前摄器）|
+|---|---|---|
+|I/O 模型	|同步非阻塞 + I/O 多路复用（epoll/select）	|异步 I/O（POSIX AIO / IOCP / io_uring）
+通知事件	|就绪事件（fd 可读/可写）	|完成事件（数据已读进用户缓冲区/已写完）
+|谁搬数据	|用户线程自己调 read/write	|内核后台完成
+|主线程职责	|epoll_wait 等事件，分发就绪事件|	注册异步读写请求；主线程继续干别的
+|工作线程职责	|做真正的 read + 业务 + write	|只做业务逻辑、善后（数据已在内核准备好）
+|对应典型	|Nginx、Redis、muduo、多数 C++ 网关	|Windows IOCP、Linux io_uring、POSIX AIO（教学/受限）
+
+
+2. 书里 7 步流程拆解  
+- 主线程调 aio_read：不是等数据，而是把“从 socket 读数据到用户缓冲区”这个任务交给内核，同时告诉内核缓冲区地址和完成通知方式（信号）。
+
+- 主线程继续干别的：不会卡在 read 上。
+
+- 内核读完后发信号：数据已经从内核缓冲区拷到用户缓冲区，通知“读完成”。
+
+- 信号处理函数选工作线程处理请求：工作线程做业务处理（解析 HTTP/JSON 等）；处理完要发响应时，调 aio_write 把“用户缓冲区 → socket”的写任务交给内核，同样指定完成通知。
+
+- 主线程继续干别的。
+
+- 内核写完后发信号：数据已经从用户缓冲区写进 socket，通知“写完成”。
+
+- 信号处理函数选工作线程善后：比如关闭 socket、回收资源。
+
+所以工作线程不再亲自做 read/write 的系统调用搬运，只做纯业务和状态善后。
+
+3. 图 8-6 的关键点  
+图里主线程那边有一个 epoll_wait()，底部文字特意解释了：
+
+- epoll_wait 只用来检测监听 socket 上的新连接事件（accept 新连接）；
+
+- 已连接 socket 的读写事件，是通过 aio_read/aio_write 注册给内核的，由内核通过信号报告完成事件；
+
+- 因此不能用 epoll_wait 去等连接 socket 的读写就绪。
+
+也就是说：
+
+- 新连接接入：还是靠 epoll 监听 listen_fd；
+
+- 连接建立后的收发：交给异步 I/O，内核完成读写后通知信号处理函数。
+
+
+总结：  
+“Reactor 基于同步 I/O 多路复用，内核通知就绪事件，工作线程自己执行 read/write 和业务处理；Proactor 基于异步 I/O，应用提交读写请求并指定缓冲区，内核后台完成数据搬运后通知完成事件，工作线程只处理业务和善后。Linux 网络服务主流仍是 epoll + Reactor；POSIX AIO 对 socket 支持有限，现代 Proactor 更依赖 io_uring，Windows 则是 IOCP。在 vLLM 网关中，接入层仍是 Reactor 模型，GPU 推理同步计算通过多进程队列解耦。”  
+
+一句话：Reactor 等“可以读了”然后自己读；Proactor 说“帮我读到这里，读完叫我”，内核连搬运一起干完再通知你——区别就在就绪/完成与数据搬运者。
 
 
 
