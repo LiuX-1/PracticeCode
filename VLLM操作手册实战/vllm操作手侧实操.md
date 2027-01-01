@@ -3153,13 +3153,60 @@ B
 
 ![alt text](image-28.png)  
 
-8. 和其他并行一句话对比
-并行	怎么切	通信	场景
-TP 张量并行	层内矩阵/注意力头/MLP 维度切	每层 AllReduce，极高频	单机多卡、NVLink
-PP 流水线并行	按层切，卡 A 前几层、卡 B 后几层	只在层边界传激活，频率低	跨机、模型超深
-DP 数据并行	模型复制多份，各处理不同请求	无/少	高吞吐、多实例
-EP 专家并行	MoE 专家分到不同卡	All-to-All	MoE 模型  
+8. 和其他并行一句话对比  
+
+|并行	|怎么切|	通信	|场景|
+|---|---|---|---|
+|TP 张量并行|	层内矩阵/注意力头/MLP| 维度切	|每层 AllReduce，极高频	|单机多卡、NVLink
+PP 流水线并行	|按层切，卡 A 前几层、卡 B 后几层	|只在层边界传激活，频率低	|跨机、模型超深
+DP 数据并行|	模型复制多份，各处理不同请求|	无/少	|高吞吐、多实例
+EP 专家并行|	MoE 专家分到不同卡	|All-to-All	|MoE 模型  
 
 “TP 是层内切分：注意力头、MLP 中间维度分到多卡，每层通过 AllReduce 聚合部分和。它通信频繁，因此依赖 NVLink 等高速互联，适合单机多卡解决单卡装不下和降低单请求延迟；跨机通常用 PP/DP 而不是 TP。vLLM 里通过 --tensor-parallel-size 配置，底层由 NCCL 做集合通信。”
 
-一句话：TP 是把每一层的大矩阵拆成多份让多卡同时算，再用 AllReduce 拼回去；它用高频通信换单卡装不下和计算加速，因此必须待在 NVLink 这种高速互联的单机里。
+一句话：TP 是把每一层的大矩阵拆成多份让多卡同时算，再用 AllReduce 拼回去；它用高频通信换单卡装不下和计算加速，因此必须待在 NVLink 这种高速互联的单机里。  
+
+
+
+### 前面聊的TP,其实就是在切模型的隐藏维度到两张卡上吗？  MLP 层指的什么  
+
+#### 隐藏维度  
+即 hidden_size。它和 Attention / FFN 的关系：  
+- Attention：hidden_size 会被拆分成多头，通常满足
+num_attention_heads × head_dim = hidden_size
+（GQA/MQA/MLA 等变体会有不同投影方式，但残差流维度仍是 hidden_size）。
+
+- FFN / MLP：先把 hidden_size 升维到 intermediate_size（常见约 4 倍），再降回 hidden_size。
+
+- Embedding / LM Head：词表投影的输入或输出维度也是 hidden_size。
+
+- LayerNorm：归一化的维度也是 hidden_size。
+
+
+#### 拆解问题 1：TP 是在切隐藏维度吗？  
+
+- 是，部分正确，但需要精确说明。  
+- 在 Transformer 层中，主要有两个模块：Self-Attention 和 MLP/FFN。
+- 对于 Attention：TP 切分 attention heads（num_attention_heads）。由于 hidden_size = num_heads * head_dim，按头切分实际上就是把投影矩阵的隐藏维度输出维度切分。对于 GQA，KV heads 也是切分/复制。  
+- 对于 MLP/FFN：TP 切分中间维度（intermediate_size，通常比 hidden_size 大 2~4 倍，例如 4096 -> 11008）。它使用列并行 + 行并行（Megatron 风格），所以每张卡得到一半 intermediate_size，以及兼容的 hidden_size 切片，并在最后执行 AllReduce。  
+- 所以“切隐藏维度”是简化的直觉，但准确的表述是：切 Attention heads（Attention 中的 hidden_size 切片）和 MLP intermediate dimension，每一层的权重被拆到不同卡上，算完用 AllReduce 合并，下一层拿到完整 hidden state（或按需保持切分/规约）。  
+
+
+#### 拆解问题 2：MLP 层是什么？  
+- Transformer 中，每个 block/layer 通常有：
+  1. Self-Attention
+  2. FFN / MLP（Feed-Forward Network / Multi-Layer Perceptron）
+  3. Residual connections + LayerNorm  
+
+- 在现代 LLM 中，MLP 通常是一个 3 矩阵结构（SwiGLU）：gate_proj、up_proj、down_proj。  
+  1. 输入 hidden_size（例如 4096）
+  2. 投影到 intermediate_size（例如 11008）用 gate/up（有时 fused gate_up_proj）
+  3. 激活（SiLU/SwiGLU，elementwise gate * silu(gate)）
+  4. 再投影回 hidden_size（down_proj）  
+
+- 计算占比：对于 LLM 推理，MLP 参数量/计算量占比通常很大（约占层参数的 2/3，当 intermediate=4h 时；在 SwiGLU 3h 中约占 60~70%）。Attention 是 O(seq^2) 在 prefill 时，但逐 token 的权重读取上，MLP 是巨大的线性计算。  
+
+- 在 TP 中，MLP 的 intermediate_size 被切分到多卡。具体：  
+  1. 列并行：gate/up 权重按 intermediate dimension 切分。
+  2. 每张卡计算自己那份 intermediate。
+  3. 行并行：down_proj 按输入（intermediate）维度切分，因此每张卡从自己那份计算部分输出（hidden_size 完整），然后 AllReduce 求和。
